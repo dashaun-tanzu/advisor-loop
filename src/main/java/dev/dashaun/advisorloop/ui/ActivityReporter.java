@@ -1,5 +1,7 @@
 package dev.dashaun.advisorloop.ui;
 
+import io.micrometer.core.instrument.MeterRegistry;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.io.PrintStream;
@@ -19,16 +21,20 @@ public class ActivityReporter {
 
 	private final PrintStream out;
 
+	private final MeterRegistry meters;
+
 	private final Map<Status, Integer> counts = new EnumMap<>(Status.class);
 
 	private boolean headerPrinted;
 
-	public ActivityReporter() {
-		this(System.out);
+	@Autowired
+	public ActivityReporter(MeterRegistry meters) {
+		this(System.out, meters);
 	}
 
-	public ActivityReporter(PrintStream out) {
+	public ActivityReporter(PrintStream out, MeterRegistry meters) {
 		this.out = out;
+		this.meters = meters;
 	}
 
 	public synchronized void report(String repo, String activity, Status status) {
@@ -39,6 +45,7 @@ public class ActivityReporter {
 			headerPrinted = true;
 		}
 		counts.merge(status, 1, Integer::sum);
+		meters.counter("advisor.loop.activities", "activity", activity, "outcome", status.label()).increment();
 		out.printf("%-" + REPO_W + "s %-" + ACTIVITY_W + "s %s%n", clip(repo, REPO_W), clip(activity, ACTIVITY_W),
 				status.label());
 		out.flush();

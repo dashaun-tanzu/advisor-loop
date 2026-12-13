@@ -15,8 +15,9 @@ import java.util.regex.Pattern;
  * output.
  *
  * <p>
- * This is the real signal, and it arrives on the <em>success</em> path: advisor exits 0,
- * writes no error files, and prints a block like
+ * This scanner is a fallback for runs without a JSON report. Advisor 1.7 prints "Add
+ * upgrade mappings for these dependencies" for direct dependencies. Older Advisor
+ * versions can exit 0 and print a block like
  *
  * <pre>
  * Please request your administrator to configure the projects of the following dependencies:
@@ -30,11 +31,7 @@ import java.util.regex.Pattern;
  * </pre>
  *
  * <p>
- * Two consequences worth remembering. Advisor never treats a missing mapping as an error,
- * so {@code .advisor/errors/} and the exit code say nothing about it. And the block is
- * followed by "No upgrade plans available", so a repository blocked by a missing mapping
- * is otherwise indistinguishable from one that is genuinely up to date — the coordinates
- * must be extracted before that phrase is believed.
+ * Check these coordinates before deciding whether the plan has work to apply.
  *
  * <p>
  * Only the bullets carrying a {@code groupId:artifactId} are collected. The nested "uses"
@@ -45,6 +42,9 @@ import java.util.regex.Pattern;
 public class UnmappedDependencyScanner {
 
 	private static final Pattern COORDINATE = Pattern.compile("^\\s*-\\s*([A-Za-z0-9._\\-]+:[A-Za-z0-9._\\-]+)\\s*$");
+
+	private static final Pattern DIRECT_MAPPINGS = Pattern.compile("Add upgrade mappings for these dependencies:",
+			Pattern.CASE_INSENSITIVE);
 
 	private final Pattern marker;
 
@@ -62,8 +62,10 @@ public class UnmappedDependencyScanner {
 		String[] lines = output.split("\\R");
 
 		int start = -1;
+		boolean directMappings = false;
 		for (int i = 0; i < lines.length; i++) {
-			if (marker.matcher(lines[i]).find()) {
+			directMappings = DIRECT_MAPPINGS.matcher(lines[i]).find();
+			if (directMappings || marker.matcher(lines[i]).find()) {
 				start = i + 1;
 				break;
 			}
@@ -76,6 +78,9 @@ public class UnmappedDependencyScanner {
 			Matcher m = COORDINATE.matcher(lines[i]);
 			if (m.matches()) {
 				coordinates.add(m.group(1));
+			}
+			else if (directMappings && !lines[i].isBlank()) {
+				break;
 			}
 		}
 		return new ArrayList<>(coordinates);

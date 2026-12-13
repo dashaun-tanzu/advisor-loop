@@ -10,6 +10,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * Builds the environment that points advisor at the local mapping store.
@@ -30,12 +31,14 @@ public class AdvisorEnv {
 
 	private final AdvisorProperties props;
 
+	private final ThreadLocal<Path> activeMappings = new ThreadLocal<>();
+
 	public AdvisorEnv(AdvisorProperties props) {
 		this.props = props;
 	}
 
 	public Map<String, String> mappingEnv() {
-		Path dir = props.mappingsDir();
+		Path dir = directory();
 		if (!containsMappings(dir)) {
 			// Pointing advisor at an empty folder buys nothing and risks a startup
 			// complaint.
@@ -45,6 +48,27 @@ public class AdvisorEnv {
 		env.put(FILEPATH_VAR, dir.toAbsolutePath().toString());
 		env.put(STRATEGY_VAR, props.mappings().mergeStrategy());
 		return env;
+	}
+
+	public Path directory() {
+		Path active = activeMappings.get();
+		return active == null ? props.mappingsDir() : active;
+	}
+
+	public <T> T withMappings(Path directory, Supplier<T> action) {
+		Path previous = activeMappings.get();
+		activeMappings.set(directory);
+		try {
+			return action.get();
+		}
+		finally {
+			if (previous == null) {
+				activeMappings.remove();
+			}
+			else {
+				activeMappings.set(previous);
+			}
+		}
 	}
 
 	private static boolean containsMappings(Path dir) {

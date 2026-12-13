@@ -4,6 +4,7 @@ import dev.dashaun.advisorloop.config.AdvisorProperties;
 import dev.dashaun.advisorloop.forge.Forge;
 import dev.dashaun.advisorloop.forge.Target;
 import dev.dashaun.advisorloop.pipeline.Pipeline;
+import dev.dashaun.advisorloop.telemetry.AdvisorTelemetry;
 import org.springframework.boot.Banner;
 import org.springframework.boot.convert.DurationStyle;
 import org.springframework.boot.ApplicationArguments;
@@ -79,7 +80,8 @@ public class AdvisorLoopApplication {
 	}
 
 	@Bean
-	ApplicationRunner singlePass(Pipeline pipeline, AdvisorProperties props, ExitCodeHolder exitCode) {
+	ApplicationRunner singlePass(Pipeline pipeline, AdvisorProperties props, ExitCodeHolder exitCode,
+			AdvisorTelemetry telemetry) {
 		return args -> {
 			// Either flag alone overrides configuration; together they crawl both forges.
 			List<Target> targets = new ArrayList<>();
@@ -93,7 +95,12 @@ public class AdvisorLoopApplication {
 						.collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new))
 					: Set.of();
 			try {
-				exitCode.set(pipeline.run(targets, dryRun, repoFilter));
+				exitCode.set(telemetry.observe("advisor.loop.pass", "mode", dryRun ? "dry_run" : "live",
+						() -> pipeline.run(targets, dryRun, repoFilter), code -> switch (code) {
+							case 0 -> "success";
+							case 1 -> "completed_with_failures";
+							default -> "could_not_start";
+						}));
 			}
 			catch (Exception e) {
 				// There is no console appender, so an escaping exception would exit

@@ -2,12 +2,15 @@ package dev.dashaun.advisorloop.mapping;
 
 import dev.dashaun.advisorloop.files.DirectoryDeletion;
 import dev.dashaun.advisorloop.advisor.AdvisorClient;
+import dev.dashaun.advisorloop.advisor.AdvisorEnv;
 import dev.dashaun.advisorloop.config.AdvisorProperties;
 import dev.dashaun.advisorloop.process.CommandResult;
+import dev.dashaun.advisorloop.telemetry.AdvisorTelemetry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
+import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
@@ -26,15 +29,15 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
 
 /**
  * The local, git-free mapping store at {@code <workspace>/mappings}.
  *
  * <p>
- * Mappings are generated one at a time and validated by re-running
- * {@code upgrade-plan get}. Every addition records the previous content of any file it
- * overwrote so a bad mapping can be reverted exactly, rather than by guessing which file
- * to delete.
+ * Mappings are installed per coordinate. Every addition records the previous content of
+ * any file it overwrote so the pipeline can restore the store after a rejected batch.
  */
 @Component
 public class MappingStore {
@@ -47,9 +50,15 @@ public class MappingStore {
 
 	private final AdvisorClient advisor;
 
-	public MappingStore(AdvisorProperties props, AdvisorClient advisor) {
+	private final AdvisorTelemetry telemetry;
+
+	private final AdvisorEnv env;
+
+	public MappingStore(AdvisorProperties props, AdvisorClient advisor, AdvisorTelemetry telemetry, AdvisorEnv env) {
 		this.props = props;
 		this.advisor = advisor;
+		this.telemetry = telemetry;
+		this.env = env;
 	}
 
 	public void init() {
@@ -61,51 +70,86 @@ public class MappingStore {
 		}
 	}
 
-	/**
-	 * Runs {@code advisor mapping create -c <coordinate>} in a scratch directory and
-	 * installs the generated files into the store.
-	 * @return the addition, or empty when advisor failed or produced nothing
-	 */
+	/** Generates and installs one coordinate for standalone callers. */
 	public Optional<MappingAddition> create(String coordinate) {
 		init();
-		Path work = props.mappingWorkDir();
-		Path generatedDir = work.resolve(".advisor/mappings");
+		return install(coordinate, generate(coordinate));
+	}
+
+	/** Generates in isolated directories and returns results in coordinate order. */
+	public List<Map<String, byte[]>> generateBatch(List<String> coordinates) {
+		if (coordinates.isEmpty()) {
+			return List.of();
+		}
+		Path snapshot = env.directory();
+		try (var workers = Executors.newFixedThreadPool(Math.min(2, coordinates.size()))) {
+			var results = coordinates.stream()
+				.map(coordinate -> CompletableFuture.supplyAsync(
+						telemetry.propagate(() -> env.withMappings(snapshot, () -> generate(coordinate))), workers))
+				.toList();
+			return results.stream().map(CompletableFuture::join).toList();
+		}
+	}
+
+	private Map<String, byte[]> generate(String coordinate) {
+		Path work = null;
 		try {
-			DirectoryDeletion.deleteRecursively(work);
-			Files.createDirectories(work);
+			Files.createDirectories(props.mappingWorkDir());
+			work = Files.createTempDirectory(props.mappingWorkDir(), "coordinate-");
+			CommandResult result = advisor.mappingCreate(work, coordinate);
+			if (!result.ok()) {
+				log.warn("advisor mapping create failed for {}: {}", coordinate, result.shortStderr());
+				return Map.of();
+			}
+			Map<String, byte[]> generated = new LinkedHashMap<>();
+			for (Path file : listJson(work.resolve(".advisor/mappings"))) {
+				generated.put(file.getFileName().toString(), Files.readAllBytes(file));
+			}
+			if (generated.isEmpty()) {
+				log.warn("advisor mapping create produced no JSON for {}", coordinate);
+			}
+			return generated;
 		}
-		catch (IOException e) {
-			log.warn("Could not prepare mapping work dir {}: {}", work, e.getMessage());
-			return Optional.empty();
+		catch (IOException | RuntimeException e) {
+			log.warn("Could not generate mapping for {}", coordinate, e);
+			return Map.of();
 		}
+		finally {
+			if (work != null) {
+				try {
+					DirectoryDeletion.deleteRecursively(work);
+				}
+				catch (IOException e) {
+					log.warn("Could not remove mapping work dir {}", work, e);
+				}
+			}
+		}
+	}
 
-		CommandResult r = advisor.mappingCreate(work, coordinate);
-		if (!r.ok()) {
-			log.warn("advisor mapping create failed for {}: {}", coordinate, r.shortStderr());
-			return Optional.empty();
-		}
-
-		List<Path> generated = listJson(generatedDir);
+	/**
+	 * Installs staged files. The pipeline installs into a private snapshot.
+	 */
+	public Optional<MappingAddition> install(String coordinate, Map<String, byte[]> generated) {
 		if (generated.isEmpty()) {
-			log.warn("advisor mapping create produced no JSON for {}", coordinate);
 			return Optional.empty();
 		}
-
+		init();
 		List<Path> added = new ArrayList<>();
 		Map<Path, byte[]> backups = new LinkedHashMap<>();
 		try {
-			for (Path src : generated) {
-				Path target = props.mappingsDir().resolve(src.getFileName().toString());
+			for (var file : generated.entrySet()) {
+				Path target = env.directory().resolve(file.getKey());
 				byte[] existing = null;
 				if (Files.exists(target)) {
 					existing = Files.readAllBytes(target);
 					backups.put(target, existing);
 				}
-				Files.write(target, asDelta(existing, Files.readAllBytes(src)));
+				byte[] merged = asDelta(existing, file.getValue());
 				added.add(target);
+				Files.write(target, merged);
 			}
 		}
-		catch (IOException e) {
+		catch (IOException | JacksonException e) {
 			log.warn("Could not install mapping for {}: {}", coordinate, e.getMessage());
 			// Undo the partial install so the store is never left half-written.
 			rollback(new MappingAddition(coordinate, added, backups));

@@ -154,6 +154,11 @@ public class GitClient {
 		return !runner.run(repoDir, timeout(), props.gitBinary(), "rev-parse", "--verify", "HEAD").ok();
 	}
 
+	public String revision(Path repoDir) {
+		CommandResult result = runner.run(repoDir, timeout(), props.gitBinary(), "rev-parse", "--verify", "HEAD");
+		return result.ok() ? result.stdout().trim() : "";
+	}
+
 	public void setIdentity(Path repoDir) {
 		runner.runOrThrow(repoDir, timeout(), props.gitBinary(), "config", "user.name", props.git().userName());
 		runner.runOrThrow(repoDir, timeout(), props.gitBinary(), "config", "user.email", props.git().userEmail());

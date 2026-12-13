@@ -10,6 +10,8 @@ advisor:
     include-subgroups: true
   # A bot PR at least this old is deleted and recreated.
   staleness: PT24H
+  # Short-lived cache for verified empty upgrade plans and no-op patch runs. Set to PT0S to disable.
+  no-op-cache-ttl: PT30M
   # Everything the bot does lives under here, relative to the working directory.
   workspace: ${user.dir}/.workspace
   bot-prefix: "[AdvisorBot]"
@@ -73,6 +75,24 @@ spring:
     name: advisor-loop
   main:
     banner-mode: off
+
+management:
+  logging:
+    export:
+      otlp:
+        enabled: false
+  tracing:
+    export:
+      enabled: ${ADVISOR_OTEL_ENABLED:false}
+    sampling:
+      probability: 1.0
+  otlp:
+    metrics:
+      export:
+        enabled: ${ADVISOR_OTEL_ENABLED:false}
+        aggregation-temporality: cumulative
+        connect-timeout: 2s
+        read-timeout: 2s
 
 # Logging is configured in logback-spring.xml: nothing goes to the console (the activity table
 # owns it), everything goes to <workspace>/advisor-loop.log. Override the path with

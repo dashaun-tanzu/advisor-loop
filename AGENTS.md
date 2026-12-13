@@ -2,8 +2,8 @@
 
 Technical guidance for coding agents (and humans reading the internals) working in this repository.
 `README.md` is the user-facing document: what the tool does, how to run it, and what to configure.
-Everything here is the *why* behind the code — the observed behaviour of `advisor` 1.6.7, the traps in
-its output, and the decisions that must not be undone.
+This guide records observed Advisor behaviour, quirks in its output, and the decisions behind the
+implementation.
 
 ## Commands
 
@@ -30,7 +30,7 @@ $(sdk home java 21.0.11-librca)/bin/java -jar target/advisor-loop.jar --groups=d
 
 Exit codes: `0` clean, `1` pass completed with at least one failed activity, `2` pass could not start.
 
-Prereqs at runtime: `advisor` 1.6.7 and `git` on `PATH`, plus the CLI for each forge in the run
+Prereqs at runtime: `advisor` 1.7.3 and `git` on `PATH`, plus the CLI for each forge in the run
 (`gh auth login` for GitHub, `glab auth login` for GitLab). Only forges actually targeted are checked.
 
 ## Architecture
@@ -60,27 +60,27 @@ A single pass over GitHub organizations and GitLab groups, driven by shelled-out
 ### The per-repo state machine (`RepoProcessor.process`)
 
 ```
-preflight   git ensureFresh -> clone, or fetch + checkout + reset --hard + clean -fdx
-(a) gate    skip silently unless pom.xml / build.gradle[.kts]
-(b) PRs     any open [AdvisorBot] PR younger than advisor.staleness (24h) -> skip the whole
-              repository, upgrade and patch alike, before advisor runs
-            otherwise every bot PR is stale -> close + delete branch, then recreate below
-(c) plan    build-config get, then the mapping loop below
+preflight   skip before clone or fetch if both kinds have fresh [AdvisorBot] PRs
+(a) gate    git ensureFresh, then skip silently unless pom.xml / build.gradle[.kts]
+(b) PRs     a fresh PR skips its own kind; for each other kind, close stale PRs and delete their branches
+(c) plan    use a cached empty result or let upgrade-plan get prepare build configuration
 (d) upgrade branch advisorbot/upgrade-<ts>, upgrade-plan apply, commit/push/PR
-(e) patch   reset to default branch, branch advisorbot/patch-<ts>, patch apply, commit/push/PR
+(e) patch   reset to default branch, restore matching build-config, branch advisorbot/patch-<ts>, patch apply, commit/push/PR
 ```
 
 Steps (d) and (e) are independent: each branches off the default branch, so the PRs never stack, and
-"no upgrade available" still allows a patch PR.
+"no upgrade available" still allows a patch PR. `BuildConfigArtifacts` captures `build-config.json`
+and `inputs-hashes.json` along with the default-branch commit before `runUpgrade`, and restores them
+after `git.resetTo` only when both the commit and the recorded input hashes still match.
+`AdvisorClient` detects build-configuration generation vs reuse from both `build-config.json`
+content fingerprints and Advisor 1.7.3 console output, and `RepoProcessor` counts first generation,
+same-pass rebuilds, reuses, and restores via `advisor.loop.build_config` and workspace logs.
 
-The fresh-PR check is repo-wide on purpose. An earlier version blocked only the matching kind, which
-almost never short-circuited anything: a repo with no upgrade available only ever has a patch PR, so
-the upgrade kind was never blocked and every re-run still paid full advisor cost. Skipping on *any*
-fresh PR is what makes a re-run cheap, since advisor is minutes per repo and everything else seconds.
-A stale PR is deliberately not deleted while a fresh one stands — that would discard a PR the same
-pass has already decided not to replace.
+The fresh-PR check uses the configured upgrade and patch branch prefixes. A fresh request preserves
+other requests of its kind and leaves the other kind eligible. A stale cleanup failure skips the
+affected kind to avoid opening a duplicate.
 
-### How advisor actually reports a missing mapping (verified 2026-08-19)
+### How advisor actually reports a missing mapping (observed on 1.6.7 on 2026-08-19)
 
 **Not as an error.** With an unmappable dependency, `upgrade-plan get` exits **0**, writes **no**
 `.advisor/errors/` file, and prints this on stdout:
@@ -129,20 +129,17 @@ ones rather than replacing them, which is what prevents a generated mapping from
 shipped one. `AdvisorEnv` omits both vars when the store holds no `.json`, since pointing advisor at
 an empty folder buys nothing.
 
-Mappings are generated **one at a time**, and `upgrade-plan get` is both the driver and the validator
-(the flowchart is in `README.md`):
+Each plan report supplies a batch of missing coordinates. Advisor Loop runs up to two `mapping create`
+calls per repository in separate scratch directories. Installs follow report order because multiple
+coordinates can merge into the same file. Install and validate in a private snapshot. Publish
+under a short lock only if the committed revision still matches its base. A
+creation failure leaves the remaining coordinates eligible for generation. If validation still names
+an installed coordinate or reports an unrelated error, restore the batch in reverse install order
+so overlapping backups restore the original files. Legacy error output can supply a single coordinate
+at a time.
 
-- plan produced → done; any mapping added in the previous round is thereby proven good
-- `MissingMapping(X)` → `advisor mapping create -c X`, install, loop (this is the only place mappings
-  are created)
-- same coordinate returns → the mapping did not help → roll it back, move on
-- `BadMapping` → roll back the newest mapping, move on
-
-**Budget.** Advisor names *every* unmappable dependency in its first answer — 46 of them for one real
-Spring Boot 4.1 + Spring AI project — so a repository's turn is budgeted at exactly that count,
-derived at runtime. There is no fixed `max-mapping-attempts` any more: a constant cap of 5 meant that
-project needed ten separate runs, and the count is finite and known up front, so the loop still
-cannot run away.
+**Budget.** The first list sets the attempt budget for the repository. Coordinates discovered beyond
+that budget are left for the next pass.
 
 **What is stored is only the coordinates.** `advisor mapping create -c X` does not return a mapping
 for X; it returns the whole project X belongs to, *as seen through X*. Ask about
@@ -209,9 +206,9 @@ written has no collision yet would still wipe the built-in recipes.
   match the message text, not the position. Note that `ErrorKind.Other`'s summary takes the *first*
   line, which for these files is the version banner — fine today because the summary is never
   displayed, but do not start relying on it.
-- **advisor 1.6.7 API drift** from the predecessor project: `mapping build` is now `mapping create`,
-  and `upgrade-plan apply` no longer accepts `--step 1` (it applies step one by default). Verify any
-  new subcommand against `advisor <cmd> --help` before coding it; the techdocs lag the binary.
+- **Advisor CLI commands (checked on 1.7.3):** Use `mapping create` to generate mappings.
+  `upgrade-plan apply` applies the first step by default. Verify new subcommands with
+  `advisor <cmd> --help` before coding them.
 - **`advisor patch apply --push` is deliberately unused.** It would open its own PR via
   `GIT_TOKEN_FOR_PRS` and bypass the `[AdvisorBot]` title convention, so we commit and open PRs
   ourselves.
@@ -230,7 +227,7 @@ written has no collision yet would still wipe the built-in recipes.
   empties the run.
 - **Bot identity** is an exact title prefix match on `[AdvisorBot]`; a human PR with that prefix would
   be treated as the bot's. Branch prefixes (`advisorbot/upgrade-`, `advisorbot/patch-`) distinguish
-  the two PRs a repo can carry; there is deliberately no per-kind blocking any more.
+  the two kinds of PRs for per-kind staleness handling.
 - **`@SpringBootTest` runs the `ApplicationRunner`.** A context test with the real `advisor.orgs`
   would start a genuine, non-dry-run pass and open pull requests. `ApplicationContextTest` pins
   `advisor.orgs=` (empty), `advisor.dry-run=true`, and a throwaway `advisor.workspace`; keep all
@@ -300,5 +297,5 @@ because 1.6.7 reports missing mappings on the success path instead — see above
   that opened mapping *PRs* against a git repo and had no patch support. Useful for history only.
 - `~/fun/dashaun-tanzu/advisor-mappings/` — the mapping git repo the predecessor used. This project
   deliberately does not touch it; mappings are local filesystem state.
-- Patch/custom-upgrade docs:
+- Patch/custom-upgrade docs (Advisor 1.6):
   https://techdocs.broadcom.com/us/en/vmware-tanzu/spring/application-advisor/1-6/app-advisor/custom-upgrades.html

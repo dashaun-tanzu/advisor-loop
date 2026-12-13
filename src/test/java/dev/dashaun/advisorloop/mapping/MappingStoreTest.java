@@ -1,9 +1,12 @@
 package dev.dashaun.advisorloop.mapping;
 
+import dev.dashaun.advisorloop.telemetry.AdvisorTelemetry;
+import io.micrometer.observation.ObservationRegistry;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
 import dev.dashaun.advisorloop.advisor.AdvisorClient;
+import dev.dashaun.advisorloop.advisor.AdvisorEnv;
 import dev.dashaun.advisorloop.config.AdvisorProperties;
 import dev.dashaun.advisorloop.process.CommandResult;
 import dev.dashaun.advisorloop.support.TestProperties;
@@ -12,10 +15,15 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -38,7 +46,7 @@ class MappingStoreTest {
 	void setUp() {
 		props = TestProperties.at(workspace);
 		advisor = mock(AdvisorClient.class);
-		store = new MappingStore(props, advisor);
+		store = new MappingStore(props, advisor, new AdvisorTelemetry(ObservationRegistry.NOOP), new AdvisorEnv(props));
 	}
 
 	/**
@@ -58,6 +66,34 @@ class MappingStoreTest {
 			Files.writeString(out.resolve(fileName), content);
 			return new CommandResult(0, "created", "", Duration.ZERO);
 		}).when(advisor).mappingCreate(any(), anyString());
+	}
+
+	@Test
+	void batch_generation_overlaps_in_separate_directories_and_keeps_report_order() {
+		var started = new CountDownLatch(2);
+		var directories = ConcurrentHashMap.<Path>newKeySet();
+		org.mockito.Mockito.doAnswer(invocation -> {
+			Path work = invocation.getArgument(0);
+			String coordinate = invocation.getArgument(1);
+			directories.add(work);
+			started.countDown();
+			if (!started.await(5, TimeUnit.SECONDS)) {
+				return new CommandResult(1, "", "mapping calls did not overlap", Duration.ZERO);
+			}
+			Path output = Files.createDirectories(work.resolve(".advisor/mappings"));
+			Files.writeString(output.resolve("widget.json"), """
+					{"slug":"widget","coordinates":["%s"]}
+					""".formatted(coordinate));
+			return new CommandResult(0, "", "", Duration.ZERO);
+		}).when(advisor).mappingCreate(any(), anyString());
+
+		var batch = store.generateBatch(List.of("a:one", "a:two"));
+
+		assertThat(directories).hasSize(2);
+		assertThat(new String(batch.get(0).get("widget.json"), StandardCharsets.UTF_8)).contains("a:one");
+		assertThat(new String(batch.get(1).get("widget.json"), StandardCharsets.UTF_8)).contains("a:two");
+		assertThat(directories).allSatisfy(path -> assertThat(path).doesNotExist());
+		assertThat(props.mappingsDir()).doesNotExist();
 	}
 
 	@Test
@@ -165,6 +201,19 @@ class MappingStoreTest {
 
 		assertThat(store.create("io.acme:widget")).isEmpty();
 		assertThat(props.mappingsDir()).isEmptyDirectory();
+	}
+
+	@Test
+	void malformed_generated_json_leaves_the_existing_mapping_intact() throws IOException {
+		advisorWrites("widget.json", "{\"slug\":\"widget\",\"coordinates\":[\"a:one\"]}");
+		store.create("a:one").orElseThrow();
+		Path stored = props.mappingsDir().resolve("widget.json");
+		String previous = Files.readString(stored);
+
+		advisorWrites("widget.json", "{");
+
+		assertThat(store.create("a:two")).isEmpty();
+		assertThat(Files.readString(stored)).isEqualTo(previous);
 	}
 
 	@Test

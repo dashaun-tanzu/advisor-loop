@@ -83,6 +83,22 @@ class UnmappedDependencyScannerTest {
 	}
 
 	@Test
+	void advisor_1_7_requests_mappings_for_direct_coordinates_only() {
+		String output = """
+				Add upgrade mappings for these dependencies:
+				  - net.logstash.logback:logstash-logback-encoder
+
+				Upgrade Plan for your Dependencies:
+				  - Step 1:
+
+				Warnings:
+				- There are no upgrade mappings configured for these transitive dependencies:
+				  - com.netflix.eureka:eureka-core
+				""";
+		assertThat(scanner.scan(output)).containsExactly("net.logstash.logback:logstash-logback-encoder");
+	}
+
+	@Test
 	void empty_and_null_are_safe() {
 		assertThat(scanner.scan(null)).isEmpty();
 		assertThat(scanner.scan("")).isEmpty();
