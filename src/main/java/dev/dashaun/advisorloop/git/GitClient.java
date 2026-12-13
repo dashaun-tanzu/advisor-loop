@@ -1,5 +1,6 @@
 package dev.dashaun.advisorloop.git;
 
+import dev.dashaun.advisorloop.files.DirectoryDeletion;
 import dev.dashaun.advisorloop.config.AdvisorProperties;
 import dev.dashaun.advisorloop.forge.ForgeClient;
 import dev.dashaun.advisorloop.process.CommandFailedException;
@@ -16,7 +17,6 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
 
 @Component
@@ -73,7 +73,12 @@ public class GitClient {
 		}
 		catch (CommandFailedException e) {
 			log.warn("ensureFresh failed for {} ({}); re-cloning", slug, e.getMessage());
-			deleteRecursively(target);
+			try {
+				DirectoryDeletion.deleteRecursively(target);
+			}
+			catch (IOException deletionFailure) {
+				log.warn("Failed to delete {}: {}", target, deletionFailure.getMessage());
+			}
 			clone(forge, slug, target);
 			checkout(target, defaultBranch);
 		}
@@ -185,19 +190,6 @@ public class GitClient {
 
 	private Duration timeout() {
 		return props.process().timeoutPerCommand();
-	}
-
-	private static void deleteRecursively(Path dir) {
-		if (!Files.exists(dir))
-			return;
-		try (var s = Files.walk(dir)) {
-			for (Path p : s.sorted(Comparator.reverseOrder()).toList()) {
-				Files.deleteIfExists(p);
-			}
-		}
-		catch (IOException e) {
-			log.warn("Failed to delete {}: {}", dir, e.getMessage());
-		}
 	}
 
 }

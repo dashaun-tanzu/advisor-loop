@@ -40,11 +40,6 @@ public class GhClient implements ForgeClient {
 	}
 
 	@Override
-	public String cloneUrl(String slug) {
-		return "https://" + host() + "/" + slug + ".git";
-	}
-
-	@Override
 	public String host() {
 		return props.githubHost();
 	}

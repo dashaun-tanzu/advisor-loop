@@ -1,5 +1,6 @@
 package dev.dashaun.advisorloop.git;
 
+import dev.dashaun.advisorloop.process.CommandRunner;
 import dev.dashaun.advisorloop.process.ProcessBuilderCommandRunner;
 import dev.dashaun.advisorloop.support.TestProperties;
 import org.junit.jupiter.api.BeforeEach;
@@ -16,6 +17,7 @@ import dev.dashaun.advisorloop.forge.model.RepoSummary;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -31,11 +33,18 @@ class GitClientTest {
 
 	private GitClient git;
 
+	private CommandRunner runner;
+
+	private Path globalConfig;
+
 	private Path repo;
 
 	@BeforeEach
 	void setUp() throws IOException {
-		ProcessBuilderCommandRunner runner = new ProcessBuilderCommandRunner();
+		globalConfig = workspace.resolve("gitconfig");
+		Map<String, String> gitEnvironment = Map.of("GIT_CONFIG_GLOBAL", globalConfig.toString());
+		ProcessBuilderCommandRunner processRunner = new ProcessBuilderCommandRunner();
+		runner = (dir, timeout, env, argv) -> processRunner.run(dir, timeout, gitEnvironment, argv);
 		git = new GitClient(runner, TestProperties.at(workspace));
 		repo = workspace.resolve("repo");
 		Files.createDirectories(repo);
@@ -91,10 +100,8 @@ class GitClientTest {
 		// If a repository genuinely commits build output, excludes must not mask edits to
 		// it.
 		writeFile("target/keep.txt", "v1");
-		new ProcessBuilderCommandRunner().runOrThrow(repo, Duration.ofMinutes(1), "git", "add", "-f",
-				"target/keep.txt");
-		new ProcessBuilderCommandRunner().runOrThrow(repo, Duration.ofMinutes(1), "git", "commit", "-qm",
-				"track build output");
+		runner.runOrThrow(repo, Duration.ofMinutes(1), "git", "add", "-f", "target/keep.txt");
+		runner.runOrThrow(repo, Duration.ofMinutes(1), "git", "commit", "-qm", "track build output");
 		git.excludeBuildArtifacts(repo);
 
 		Files.writeString(repo.resolve("target/keep.txt"), "v2");
@@ -103,31 +110,26 @@ class GitClientTest {
 	}
 
 	@Test
-	void github_credentials_are_delegated_to_gh_on_the_clone_only() {
+	void github_credentials_are_delegated_to_gh_on_the_clone_only() throws IOException {
 		// A machine set up for SSH has no HTTPS credential, so pushes would fail without
 		// this.
+		Duration timeout = Duration.ofMinutes(1);
+		String key = "credential.https://github.com.helper";
+		runner.runOrThrow(repo, timeout, "git", "config", "--global", key, "fixture-helper");
+		String originalGlobalConfig = Files.readString(globalConfig);
+
 		git.useForgeCredentials(forgeStub("github.com", "gh"), repo);
 
-		ProcessBuilderCommandRunner runner = new ProcessBuilderCommandRunner();
-		String local = runner
-			.runOrThrow(repo, Duration.ofMinutes(1), "git", "config", "--local", "--get",
-					"credential.https://github.com.helper")
-			.stdout();
-		assertThat(local).contains("gh auth git-credential");
-
-		// It must not have leaked into the machine's global config.
-		int globalExit = runner
-			.run(repo, Duration.ofMinutes(1), "git", "config", "--global", "--get",
-					"credential.https://github.com.helper")
-			.exitCode();
-		assertThat(globalExit).as("global git config must be untouched").isNotZero();
+		String local = runner.runOrThrow(repo, timeout, "git", "config", "--local", "--get", key).stdout();
+		assertThat(local.strip()).isEqualTo("!gh auth git-credential");
+		assertThat(Files.readString(globalConfig)).isEqualTo(originalGlobalConfig);
 	}
 
 	@Test
 	void gitlab_credentials_are_delegated_to_glab_for_its_own_host() {
 		git.useForgeCredentials(forgeStub("gitlab.example.com", "glab"), repo);
 
-		String local = new ProcessBuilderCommandRunner()
+		String local = runner
 			.runOrThrow(repo, Duration.ofMinutes(1), "git", "config", "--local", "--get",
 					"credential.https://gitlab.example.com.helper")
 			.stdout();
@@ -176,11 +178,6 @@ class GitClientTest {
 			@Override
 			public String createPr(String s1, String s2, String s3, String s4, String s5, boolean d) {
 				return "";
-			}
-
-			@Override
-			public String cloneUrl(String slug) {
-				return "https://" + host + "/" + slug + ".git";
 			}
 
 			@Override

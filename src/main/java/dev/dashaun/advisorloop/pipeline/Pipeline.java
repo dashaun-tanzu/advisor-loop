@@ -45,15 +45,9 @@ public class Pipeline {
 	}
 
 	/**
-	 * @return process exit code: 0 clean, 1 completed with failures, 2 could not start.
-	 */
-	public int run(List<Target> targets, boolean dryRun) {
-		return run(targets, dryRun, Set.of());
-	}
-
-	/**
 	 * @param repoFilter when non-empty, restricts the pass to these repositories. Useful
 	 * for inspecting what the bot produces before turning it loose on a namespace.
+	 * @return process exit code: 0 clean, 1 completed with failures, 2 could not start.
 	 */
 	public int run(List<Target> targets, boolean dryRun, Set<String> repoFilter) {
 		List<Target> effective = (targets == null || targets.isEmpty()) ? configuredTargets() : targets;

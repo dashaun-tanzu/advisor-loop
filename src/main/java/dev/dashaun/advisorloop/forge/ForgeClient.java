@@ -38,7 +38,9 @@ public interface ForgeClient {
 	String createPr(String slug, String base, String head, String title, String body, boolean dryRun);
 
 	/** HTTPS URL used to clone {@code slug} from this forge. */
-	String cloneUrl(String slug);
+	default String cloneUrl(String slug) {
+		return "https://" + host() + "/" + slug + ".git";
+	}
 
 	/** Host name used for git credential configuration, e.g. {@code github.com}. */
 	String host();

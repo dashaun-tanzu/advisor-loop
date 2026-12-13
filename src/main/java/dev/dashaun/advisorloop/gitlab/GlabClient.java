@@ -65,11 +65,6 @@ public class GlabClient implements ForgeClient {
 	}
 
 	@Override
-	public String cloneUrl(String slug) {
-		return "https://" + host() + "/" + slug + ".git";
-	}
-
-	@Override
 	public String host() {
 		return props.gitlab().host();
 	}

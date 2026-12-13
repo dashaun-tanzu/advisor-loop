@@ -1,5 +1,6 @@
 package dev.dashaun.advisorloop.mapping;
 
+import dev.dashaun.advisorloop.files.DirectoryDeletion;
 import dev.dashaun.advisorloop.advisor.AdvisorClient;
 import dev.dashaun.advisorloop.config.AdvisorProperties;
 import dev.dashaun.advisorloop.process.CommandResult;
@@ -19,7 +20,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -52,10 +52,6 @@ public class MappingStore {
 		this.advisor = advisor;
 	}
 
-	public Path dir() {
-		return props.mappingsDir();
-	}
-
 	public void init() {
 		try {
 			Files.createDirectories(props.mappingsDir());
@@ -75,7 +71,7 @@ public class MappingStore {
 		Path work = props.mappingWorkDir();
 		Path generatedDir = work.resolve(".advisor/mappings");
 		try {
-			deleteRecursively(work);
+			DirectoryDeletion.deleteRecursively(work);
 			Files.createDirectories(work);
 		}
 		catch (IOException e) {
@@ -218,16 +214,6 @@ public class MappingStore {
 		catch (IOException e) {
 			log.warn("Could not list generated mappings in {}: {}", dir, e.getMessage());
 			return List.of();
-		}
-	}
-
-	private static void deleteRecursively(Path dir) throws IOException {
-		if (!Files.exists(dir))
-			return;
-		try (var s = Files.walk(dir)) {
-			for (Path p : s.sorted(Comparator.reverseOrder()).toList()) {
-				Files.deleteIfExists(p);
-			}
 		}
 	}
 

@@ -47,7 +47,7 @@ class ApplicationContextTest {
 	void an_empty_org_list_refuses_to_run_rather_than_crawling_nothing_silently() {
 		// This is also what stops the auto-started ApplicationRunner from touching GitHub
 		// here.
-		assertThat(pipeline.run(java.util.List.of(), true)).isEqualTo(2);
+		assertThat(pipeline.run(java.util.List.of(), true, java.util.Set.of())).isEqualTo(2);
 	}
 
 	@Test

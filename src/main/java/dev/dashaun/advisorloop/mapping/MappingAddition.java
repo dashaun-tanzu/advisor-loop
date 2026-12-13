@@ -20,7 +20,4 @@ public record MappingAddition(String coordinate, List<Path> added, Map<Path, byt
 		backups = Map.copyOf(backups);
 	}
 
-	public String describe() {
-		return coordinate + " -> " + added.stream().map(p -> p.getFileName().toString()).toList();
-	}
 }

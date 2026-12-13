@@ -33,10 +33,6 @@ public class NamespaceProcessor {
 		this.reporter = reporter;
 	}
 
-	public void process(ForgeClient forge, Target target, boolean dryRun) {
-		process(forge, target, dryRun, Set.of());
-	}
-
 	/**
 	 * @param repoFilter when non-empty, only repositories whose full slug or bare name
 	 * appears here are processed. Everything else is passed over in silence.
