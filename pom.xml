@@ -15,6 +15,8 @@
   <description>Single pass of Application Advisor across GitHub orgs</description>
   <properties>
     <java.version>21</java.version>
+    <jackson-2-bom.version>2.22.4</jackson-2-bom.version>
+    <jackson-bom.version>3.2.4</jackson-bom.version>
   </properties>
   <dependencies>
     <dependency>
@@ -28,7 +30,6 @@
     <dependency>
       <groupId>tools.jackson.core</groupId>
       <artifactId>jackson-databind</artifactId>
-      <version>3.2.4</version>
     </dependency>
     <dependency>
       <groupId>org.springframework.boot</groupId>
