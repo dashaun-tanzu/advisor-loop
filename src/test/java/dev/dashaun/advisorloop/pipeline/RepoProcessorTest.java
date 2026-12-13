@@ -1,5 +1,9 @@
 package dev.dashaun.advisorloop.pipeline;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import dev.dashaun.advisorloop.advisor.AdvisorClient;
 import dev.dashaun.advisorloop.advisor.AdvisorErrorClassifier;
 import dev.dashaun.advisorloop.advisor.AdvisorOutcome;
@@ -18,6 +22,7 @@ import dev.dashaun.advisorloop.ui.ActivityReporter;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.slf4j.LoggerFactory;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -470,9 +475,27 @@ class RepoProcessorTest {
 		when(git.hasNoCommits(any())).thenReturn(false); // a real repo, genuinely
 															// unreachable
 
-		processor.process(gh, SLUG, "main", false);
+		Logger logger = (Logger) LoggerFactory.getLogger(RepoProcessor.class);
+		ListAppender<ILoggingEvent> events = new ListAppender<>();
+		boolean wasAdditive = logger.isAdditive();
+		events.start();
+		logger.addAppender(events);
+		logger.setAdditive(false);
+		try {
+			processor.process(gh, SLUG, "main", false);
+		}
+		finally {
+			logger.setAdditive(wasAdditive);
+			logger.detachAppender(events);
+			events.stop();
+		}
 
 		assertThat(output()).contains("clone", "fail");
+		assertThat(events.list).anySatisfy(event -> {
+			assertThat(event.getLevel()).isEqualTo(Level.WARN);
+			assertThat(event.getFormattedMessage()).contains("clone/refresh failed", SLUG);
+			assertThat(event.getThrowableProxy().getMessage()).isEqualTo("network");
+		});
 	}
 
 }
