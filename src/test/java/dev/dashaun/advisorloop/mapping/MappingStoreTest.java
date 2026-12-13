@@ -1,7 +1,8 @@
 package dev.dashaun.advisorloop.mapping;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import dev.dashaun.advisorloop.advisor.AdvisorClient;
 import dev.dashaun.advisorloop.config.AdvisorProperties;
 import dev.dashaun.advisorloop.process.CommandResult;
@@ -91,9 +92,8 @@ class MappingStoreTest {
 
 		store.create("b:starter").orElseThrow();
 
-		JsonNode stored = new ObjectMapper()
-			.readTree(Files.readString(props.mappingsDir().resolve("spring-boot.json")));
-		assertThat(stored.path("slug").asText()).isEqualTo("spring-boot");
+		JsonNode stored = new JsonMapper().readTree(Files.readString(props.mappingsDir().resolve("spring-boot.json")));
+		assertThat(stored.path("slug").asString()).isEqualTo("spring-boot");
 		assertThat(stored.path("coordinates").toString()).contains("b:starter");
 		assertThat(stored.path("rewrite").isObject()).as("must be present or validation fails").isTrue();
 		assertThat(stored.path("rewrite")).as("but empty, so built-in recipes survive").isEmpty();
@@ -115,8 +115,8 @@ class MappingStoreTest {
 			.doesNotExist();
 		assertThat(second.added()).containsExactly(only);
 
-		JsonNode merged = new ObjectMapper().readTree(Files.readString(only));
-		assertThat(merged.path("slug").asText()).isEqualTo("spring-boot");
+		JsonNode merged = new JsonMapper().readTree(Files.readString(only));
+		assertThat(merged.path("slug").asString()).isEqualTo("spring-boot");
 		assertThat(merged.path("coordinates").toString()).contains("b:starter")
 			.contains("b:grpc")
 			.contains("b:spring-boot");
@@ -131,8 +131,7 @@ class MappingStoreTest {
 			store.create("b:art" + i).orElseThrow();
 		}
 
-		JsonNode merged = new ObjectMapper()
-			.readTree(Files.readString(props.mappingsDir().resolve("spring-boot.json")));
+		JsonNode merged = new JsonMapper().readTree(Files.readString(props.mappingsDir().resolve("spring-boot.json")));
 		assertThat(merged.path("coordinates").size()).isEqualTo(6); // shared + art0..art4
 		assertThat(Files.list(props.mappingsDir()).count()).isEqualTo(1);
 	}

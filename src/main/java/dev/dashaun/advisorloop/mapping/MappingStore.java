@@ -7,10 +7,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -40,7 +41,7 @@ public class MappingStore {
 
 	private static final Logger log = LoggerFactory.getLogger(MappingStore.class);
 
-	private final ObjectMapper mapper = new ObjectMapper();
+	private final ObjectMapper mapper = new JsonMapper();
 
 	private final AdvisorProperties props;
 
@@ -198,7 +199,7 @@ public class MappingStore {
 
 	private static void collectCoordinates(ObjectNode node, Set<String> into) {
 		for (JsonNode c : node.path("coordinates")) {
-			String value = c.asText(null);
+			String value = c.asString(null);
 			if (value != null && !value.isBlank()) {
 				into.add(value);
 			}

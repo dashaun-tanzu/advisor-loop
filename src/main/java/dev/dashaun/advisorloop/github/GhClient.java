@@ -1,10 +1,8 @@
 package dev.dashaun.advisorloop.github;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.json.JsonMapper;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import dev.dashaun.advisorloop.config.AdvisorProperties;
 import dev.dashaun.advisorloop.forge.Forge;
 import dev.dashaun.advisorloop.forge.ForgeClient;
@@ -15,8 +13,8 @@ import dev.dashaun.advisorloop.process.CommandRunner;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
+import tools.jackson.core.JacksonException;
 
-import java.io.IOException;
 import java.time.Duration;
 import java.util.List;
 
@@ -29,10 +27,7 @@ public class GhClient implements ForgeClient {
 
 	private final AdvisorProperties props;
 
-	private final ObjectMapper mapper = JsonMapper.builder()
-		.addModule(new JavaTimeModule())
-		.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
-		.build();
+	private final ObjectMapper mapper = JsonMapper.builder().build();
 
 	public GhClient(CommandRunner runner, AdvisorProperties props) {
 		this.runner = runner;
@@ -138,7 +133,7 @@ public class GhClient implements ForgeClient {
 		try {
 			return mapper.readValue(json, ref);
 		}
-		catch (IOException e) {
+		catch (JacksonException e) {
 			throw new IllegalStateException("Failed to parse gh JSON: " + e.getMessage(), e);
 		}
 	}
