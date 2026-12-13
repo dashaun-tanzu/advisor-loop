@@ -146,6 +146,17 @@ for these transitive dependencies:"), or after a successful apply with "Warnings
 `completedWithWarnings` recognises those console shapes so they are not treated as errors. A
 `BLOCKED` plan reports `upgrade-plan get` as `skip`.
 
+**A plan with steps never enters the mapping loop.** Observed 2026-12-13 on every `dashaun-demo`
+Spring Cloud Netflix repo: 1.7.3 exited `10` with a plan (step 1 "java from 8 to 11") and listed
+`eureka-core`, `eureka-client`, `netflix-eventbus`, and `commons-configuration` as unmapped
+transitive dependencies. The loop generated mappings for them, and the resulting
+coordinate-only mappings (with "Incomplete ... mappings: version 1.10.x does not exist" warnings)
+made Advisor insert a new step 1 that upgrades the transitive `apache-commons-lang` and
+`apache-commons-math`. Nothing in the POM declares them, so `upgrade-plan apply` reported
+success, left no diff, and no upgrade PR was opened on any repo while patch PRs kept working.
+`resolveUpgradePlan` now returns a plan that is `ok()` immediately; only `BLOCKED`,
+`NO_UPGRADE_AVAILABLE`, or errored plans generate mappings.
+
 **Advisor 1.6.7, observed 2026-08-19 (the console fallback).** With an unmappable dependency,
 `upgrade-plan get` exited **0**, wrote **no** `.advisor/errors/` file, and printed this on stdout:
 

@@ -224,6 +224,12 @@ public class RepoProcessor {
 				() -> getUpgradePlan(slug, workdir, buildConfig));
 
 		while (plan != null) {
+			// A plan with steps is applied as-is. Mappings generated for its transitive
+			// warnings carry no versions or recipes, and Advisor then inserts an
+			// unrewritable step 1 for those projects, so upgrade-plan apply leaves no diff.
+			if (plan.ok()) {
+				return plan;
+			}
 			List<String> untried = requestedMappings(plan).stream()
 				.distinct()
 				.filter(coordinate -> !attempted.contains(coordinate))

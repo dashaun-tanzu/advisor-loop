@@ -398,6 +398,23 @@ class RepoProcessorTest {
 	}
 
 	@Test
+	void a_plan_with_steps_is_applied_without_generating_mappings_for_its_transitive_warnings() {
+		// Advisor 1.7.3 exits 10 with a usable plan and lists unmapped transitive
+		// dependencies. Mapping them inserts an unrewritable step 1 and apply leaves no diff.
+		when(advisor.upgradePlanGet(any()))
+			.thenReturn(new AdvisorRunResult(AdvisorOutcome.OK, new CommandResult(10, "plan", "", Duration.ZERO),
+					List.of(), Optional.of(List.of("com.netflix.eureka:eureka-core"))));
+
+		processor.process(gh, SLUG, "main", false);
+
+		verify(mappings, never()).generateBatch(any());
+		verify(mappings, never()).install(anyString(), any());
+		verify(advisor, times(1)).upgradePlanGet(repoDir);
+		verify(advisor).upgradePlanApply(repoDir);
+		assertThat(output()).contains("upgrade PR");
+	}
+
+	@Test
 	void a_genuinely_up_to_date_repo_generates_no_mappings() {
 		when(advisor.upgradePlanGet(any())).thenReturn(noUpgrade());
 
