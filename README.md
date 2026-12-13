@@ -1,11 +1,11 @@
 # advisor-loop
 
-A reference implementation of running [Tanzu Application Advisor](https://enterprise.spring.io/spring-application-advisor/)
-at scale. It walks every repository in a set of GitHub organizations and GitLab groups **once**, runs
-advisor 1.7.3 against each Maven or Gradle project, opens pull requests for what it finds, and stops.
-Nothing daemonizes and nothing is scheduled — you run the pass again when you want another one.
+Run [Tanzu Application Advisor](https://enterprise.spring.io/spring-application-advisor/) across
+every repository in your GitHub organizations and GitLab groups, in one pass.
 
-The output is the whole user interface: `Org/Repo - activity - status`, one line per activity.
+For each Maven or Gradle project, advisor-loop runs Advisor 1.7.3, opens an upgrade pull request and
+a patch pull request when there is work to do, prints one line per activity, and exits. It does not
+run as a daemon and does not schedule itself. Run it again when you want another pass.
 
 ```
 $ java -jar target/advisor-loop.jar --groups=dashaun-live
@@ -20,94 +20,173 @@ dashaun-live/live.dashaun.gateway.routing            apply patch          succes
 dashaun-live/live.dashaun.gateway.routing            patch MR             success
 dashaun-live/live.dashaun.mvc.hello                  fresh MR             skip
 
-11 success, 1 fail, 1 skip
+6 success, 0 fail, 1 skip
 ```
 
-A repository with no build file produces no lines at all. `fresh PR` / `fresh MR` means an existing
-bot request of each kind is under 24 hours old, so the repository was skipped before Advisor ran.
-When just one kind has a fresh request, that kind's `upgrade PR` or `patch PR` activity shows `skip`.
-Statuses are `success`, `fail`, or `skip`.
+That table is the whole user interface. Diagnostics go to a log file (see
+[Troubleshooting](#troubleshooting)).
 
-## The loop
+## Quick start
 
-Advisor Loop processes up to two repositories concurrently within each namespace. Activity rows can
-interleave across repositories.
+You need:
+
+- Java 21 (the version is pinned in `.sdkmanrc`)
+- `advisor` 1.7.3 and `git` on `PATH`
+- `gh`, authenticated with `gh auth login`, if you target GitHub
+- `glab`, authenticated with `glab auth login`, if you target GitLab (verified with glab 1.114.0)
+
+Only the forges in the current run are checked, so a GitHub-only setup never needs `glab`.
+
+```sh
+sdk env install
+./mvnw package
+
+# Try one repository without pushing anything
+java -jar target/advisor-loop.jar --orgs=my-org --repos=my-service --dry-run
+```
+
+## Running
+
+```sh
+java -jar target/advisor-loop.jar                     # namespaces from application.yml
+java -jar target/advisor-loop.jar --orgs=foo,bar      # GitHub organizations
+java -jar target/advisor-loop.jar --groups=x,y        # GitLab groups
+java -jar target/advisor-loop.jar --orgs=a --groups=b # both forges in one pass
+java -jar target/advisor-loop.jar --repos=one,two     # only these repositories
+java -jar target/advisor-loop.jar --staleness=1h      # recreate bot requests older than 1h (default 24h)
+java -jar target/advisor-loop.jar --dry-run           # clone and analyse; never push or open anything
+```
+
+`--repos` takes a bare repository name or a full `namespace/name` slug, ignores case, and works on
+both forges. Combine it with `--dry-run` to see what the bot would do to one repository before you
+point it at a whole namespace.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | The pass finished with no failures |
+| `1` | The pass finished, and at least one activity failed |
+| `2` | The pass could not start: nothing configured to crawl, a forge CLI missing or unauthenticated, or another run holds the lock |
+
+## Reading the output
+
+Each row is `org/repo`, an activity, and a status of `success`, `fail`, or `skip`.
+
+- A repository with no `pom.xml` or `build.gradle[.kts]` prints nothing.
+- `fresh PR` or `fresh MR` with `skip` means the repository already has both an upgrade request and a
+  patch request from the bot, each younger than the staleness window (24 hours by default). Advisor
+  does not run.
+- When only one kind of request is fresh, that kind's row (`upgrade PR` or `patch PR`) shows `skip`
+  and the other kind runs as normal.
+
+Up to two repositories in a namespace are processed at once, so rows from different repositories can
+interleave.
+
+GitLab merge requests are labelled `MR` and GitHub pull requests `PR`. The rest of this document says
+"request" when it means either.
+
+## How a pass works
+
+A pass checks its prerequisites once, then works through each namespace in turn.
 
 ```mermaid
 flowchart TD
-    START(["advisor-loop --orgs=... --groups=..."]) --> TGT["Resolve targets<br/>GitHub orgs + GitLab groups<br/>authenticate only the forges in this pass"]
-    TGT --> LIST["List repositories<br/>gh repo list / glab api groups/:id/projects"]
-    LIST --> MORE{"More repositories?"}
-
-    MORE -->|no| SUM(["Print summary<br/>exit 0 clean / 1 had failures"])
-
-    MORE -->|yes| PR{"Fresh upgrade AND patch requests?"}
-    PR -->|yes| MORE
-    PR -->|no| FRESH["Clone, or fetch + reset --hard + clean -fdx<br/>to the default branch"]
-    FRESH --> GATE{"pom.xml or<br/>build.gradle[.kts]?"}
-    GATE -->|no| MORE
-
-    GATE -->|yes| STALE["Close stale requests and delete their branches<br/>for each kind without a fresh request"]
-    STALE --> UPGRADE_CHECK{"Upgrade needed?"}
-    UPGRADE_CHECK -->|yes| MAP[["Mapping loop<br/>see below"]]
-    UPGRADE_CHECK -->|no| PATCH_CHECK
-    MAP --> PLAN{"Upgrade plan?"}
-
-    PLAN -->|yes| UP["branch advisorbot/upgrade-ts<br/>advisor upgrade-plan apply<br/>commit, push, open upgrade PR/MR"]
-    PLAN -->|no| PATCH_CHECK
-    UP --> PATCH_CHECK{"Patch needed?"}
-    PATCH_CHECK -->|no| MORE
-    PATCH_CHECK -->|yes| RESET["Reset to the default branch"]
-    RESET --> PATCH["branch advisorbot/patch-ts<br/>advisor patch apply<br/>commit, push, open patch PR/MR"]
-    PATCH --> MORE
+    START(["advisor-loop"]) --> TGT["Resolve targets<br/>GitHub orgs + GitLab groups"]
+    TGT --> AUTH{"Any targets, and every forge CLI<br/>in this pass authenticated?"}
+    AUTH -->|no| EXIT2(["exit 2"])
+    AUTH -->|yes| LOCK{"Workspace lock acquired?"}
+    LOCK -->|no| EXIT2
+    LOCK -->|yes| NS["Next namespace: list repositories,<br/>apply --repos, archived and fork filters"]
+    NS --> REPOS[["Process each repository,<br/>two at a time"]]
+    REPOS --> MORE{"More namespaces?"}
+    MORE -->|yes| NS
+    MORE -->|no| SUM(["Release the lock and print the summary<br/>exit 0 clean / 1 had failures"])
 ```
 
-A fresh upgrade request skips upgrade planning and application. A fresh patch request skips patching.
-The staleness window applies separately to each kind. Both branches start at the default branch, so
-an upgrade is never required to produce a patch.
+### One repository
 
-## The mapping loop
-
-Advisor reports missing mappings in `excludedProjects` in `upgrade-plan.json`. Advisor Loop runs
-up to two `advisor mapping create` calls concurrently per repository, each in its own scratch
-directory. It merges the results in report order and calls `upgrade-plan get` once to validate the
-batch against a private snapshot. Other repositories keep using committed snapshots during validation.
-If another batch publishes first, the pending batch is validated again against the new revision.
-
-Empty upgrade plans and successful patch runs with an empty patch report and no Git changes are
-cached for 30 minutes. The cache key includes the default-branch commit, Advisor version, and
-mapping-store revision. Set `--advisor.no-op-cache-ttl=PT0S` to disable the cache.
-
-Advisor generates build configuration during plan retrieval. When the same repository also needs
-patching, Advisor Loop restores the configuration and input hashes after the reset if the checkout
-commit and recorded inputs still match the default branch. Same-pass build-configuration
-generations, reuses, rebuilds, and restores are counted in telemetry and logged to the workspace log.
+Each repository has two independent tracks, upgrade and patch. A track is eligible when its kind
+has no fresh bot request and any stale ones were closed successfully. New branches are named
+`advisorbot/upgrade-<timestamp>` and `advisorbot/patch-<timestamp>`, and each starts from the default
+branch.
 
 ```mermaid
 flowchart TD
-    GET["advisor upgrade-plan get"] --> OUT{"What came back?"}
-    OUT -->|"No mappings left to attempt"| DONE["Use the plan if it has applicable upgrades"]
-    OUT -->|"Untried coordinates"| CREATE["Generate and install mappings for the batch"]
-    CREATE -->|"At least one installed"| GET
-    CREATE -->|"None installed"| STOP["Continue to patching"]
-    OUT -->|"Validation still names an installed coordinate<br/>or rejects the plan"| ROLL["Roll back the batch in reverse install order"]
+    R(["Repository"]) --> BOTH{"Fresh upgrade AND<br/>fresh patch request?"}
+    BOTH -->|yes| SKIPALL(["fresh PR/MR skip<br/>Advisor never runs"])
+    BOTH -->|no| CLONE["Clone, or fetch and reset<br/>to the default branch"]
+    CLONE --> BUILD{"pom.xml or<br/>build.gradle[.kts]?"}
+    BUILD -->|no| QUIET(["No output"])
+    BUILD -->|yes| STALE["Close stale requests<br/>and delete their branches"]
+    STALE --> U1
+
+    subgraph UPGRADE ["Upgrade track"]
+        U1{"Eligible, and not<br/>a cached no-op?"} -->|yes| MAP[["upgrade-plan get<br/>+ mapping loop"]]
+        MAP --> UP{"Applicable plan?"}
+        UP -->|yes| UA["upgrade-plan apply<br/>on a new branch,<br/>open upgrade PR/MR"]
+    end
+
+    subgraph PATCH ["Patch track"]
+        P1{"Eligible, and not<br/>a cached no-op?"} -->|yes| PR["Reset to the default branch,<br/>restore build configuration"]
+        PR --> PA["patch apply<br/>on a new branch,<br/>open patch PR/MR"]
+    end
+
+    U1 -->|no| P1
+    UP -->|no| P1
+    UA --> P1
+    P1 -->|no| DONE(["Done"])
+    PA --> DONE
+```
+
+Because both branches start from the default branch, the requests never stack and a repository can
+get a patch without an upgrade. A repository that fails to clone reports `clone fail`; an empty repository
+is skipped without output.
+
+### The mapping loop
+
+Advisor lists the dependencies it has no mapping for in `excludedProjects` in `upgrade-plan.json`.
+advisor-loop generates mappings for them, then asks Advisor for the plan again to check that they
+helped.
+
+```mermaid
+flowchart TD
+    GET["advisor upgrade-plan get<br/>in a private snapshot"] --> OUT{"Untried missing coordinates<br/>within the budget?"}
+    OUT -->|no| DONE(["Use the plan if it has applicable upgrades"])
+    OUT -->|yes| CREATE["advisor mapping create<br/>two at a time"]
+    CREATE --> INSTALL{"Any mapping installed<br/>in a fresh snapshot?"}
+    INSTALL -->|no| STOP(["No upgrade; continue to patching"])
+    INSTALL -->|yes| VAL["advisor upgrade-plan get<br/>to validate the batch"]
+    VAL --> OK{"Plan no longer names<br/>the installed coordinates?"}
+    OK -->|no| ROLL["Roll back the batch<br/>in reverse install order"]
     ROLL --> STOP
+    OK -->|yes| PUB{"Store unchanged<br/>since the snapshot?"}
+    PUB -->|yes| COMMIT["Publish to .workspace/mappings"]
+    COMMIT --> OUT
+    PUB -->|"no: revalidate, up to 3 times"| INSTALL
+    PUB -->|"still changing"| FAIL(["mapping create fail<br/>no upgrade"])
 ```
 
-The first list sets the per-repository attempt budget. A failed creation does not stop the remaining
-coordinates. If validation rejects the installed batch, rollback restores the previous mapping files.
+- The first `excludedProjects` list sets how many mappings a repository may attempt.
+- Up to two `advisor mapping create` calls run at once per repository, each in its own scratch
+  directory. Results are merged in report order.
+- One `upgrade-plan get` validates the whole batch against a private snapshot of the store. Other
+  repositories keep reading the committed store in the meantime. If another batch is published first,
+  the pending batch is validated again against the new revision.
+- A failed creation does not stop the remaining coordinates. If validation rejects the batch, the
+  previous mapping files are restored.
 
-Mappings live on the local filesystem at `.workspace/mappings` — there is no mappings git repo and no
-mapping PRs. Advisor is pointed at that folder for every invocation, with `override` so these mappings
-layer on top of the built-in ones rather than replacing them:
+### The mapping store
+
+Mappings live on the local filesystem in `.workspace/mappings`. There is no mappings Git repository
+and there are no mapping pull requests. Every Advisor invocation reads the folder with the `override`
+merge strategy, so these mappings layer on top of Advisor's built-in ones instead of replacing them:
 
 ```
 SPRING_ADVISOR_MAPPING_CUSTOM_0_FILEPATH=<abs>/.workspace/mappings
 SPRING_ADVISOR_MAPPING_CUSTOM_0_MERGE_STRATEGY=override
 ```
 
-Each file keeps a `slug`, the union of coordinates learned for it, and a deliberately **empty**
-`rewrite` block, so advisor's own version graph and upgrade recipes survive:
+Each file holds a `slug`, every coordinate learned for it, and a deliberately **empty** `rewrite`
+block, which keeps Advisor's own version graph and upgrade recipes in charge:
 
 ```json
 { "slug": "spring-boot",
@@ -115,55 +194,86 @@ Each file keeps a `slug`, the union of coordinates learned for it, and a deliber
   "rewrite": {} }
 ```
 
-**The store is global.** Mappings apply to every repository on both forges, so one repository's turn
-changes what every later repository sees — a GitLab project took its upgrade MR using mappings
-generated entirely from GitHub repositories. That reach is the point, and the rollback path is the
-guard on it.
+**The store is global.** A mapping learned on one repository applies to every later repository on
+both forges. In practice, a GitLab project got its upgrade MR from mappings generated entirely on
+GitHub repositories. That reach is the point; rollback is what keeps a bad mapping from spreading.
 
-`AGENTS.md` explains why the `rewrite` block must be empty, why a mapping is never keyed by anything
-but its slug, and which projects this cannot help.
+`AGENTS.md` explains why `rewrite` must stay empty, why mappings are keyed only by slug, and which
+projects this approach cannot help.
 
-## Running
+### Caching and reuse
 
-```sh
-export JAVA_HOME=$(sdk home java 21.0.11-librca)
-mvn package
-
-java -jar target/advisor-loop.jar                     # namespaces from application.yml
-java -jar target/advisor-loop.jar --orgs=foo,bar      # GitHub organizations
-java -jar target/advisor-loop.jar --groups=x,y        # GitLab groups
-java -jar target/advisor-loop.jar --orgs=a --groups=b # both forges in one pass
-java -jar target/advisor-loop.jar --repos=one,two     # restrict to named repositories
-java -jar target/advisor-loop.jar --staleness=1h      # recreate bot PRs older than 1h (default 24h)
-java -jar target/advisor-loop.jar --dry-run           # clone and analyse, never push or open anything
-```
-
-`--repos` accepts either the bare repository name or the full `namespace/name` slug, case-insensitive,
-and works on both forges. It is the way to inspect what the bot produces on one repository before
-turning it loose on a whole namespace:
-
-```sh
-java -jar target/advisor-loop.jar --groups=my-group --repos=my-service --dry-run
-```
-
-Exit codes: `0` clean pass, `1` the pass completed with at least one failed activity, `2` the pass could not start (nothing configured to crawl, a forge CLI missing or unauthenticated, or another run holds the lock).
-
-Prerequisites: `advisor` 1.7.3 and `git` on `PATH`, plus the CLI for each forge you target — `gh auth login` for GitHub, `glab auth login` for GitLab (verified against glab 1.114.0). Only the forges actually in the run are checked, so GitHub-only users never need `glab`.
+- **No-op cache.** Empty upgrade plans, and patch runs that produce an empty report and no Git
+  changes, are cached for 30 minutes. The key includes the default-branch commit, the Advisor
+  version, and the mapping-store revision. Disable it with `--advisor.no-op-cache-ttl=PT0S`.
+- **Build configuration.** Advisor generates build configuration while it retrieves the upgrade plan.
+  When the same repository also needs a patch, advisor-loop restores that configuration and its input
+  hashes after the reset, provided the commit and recorded inputs still match the default branch.
+  Generations, reuses, rebuilds, and restores are counted in telemetry and written to the workspace
+  log.
 
 ## GitLab
 
-GitLab support is symmetric with GitHub: same state machine, same `[AdvisorBot]` prefix, same 24-hour staleness rule. Merge requests are called MRs in the output, so you see `upgrade MR` and `patch MR` instead of `upgrade PR`.
+GitLab works the same way as GitHub: same flow, same `[AdvisorBot]` title prefix, same staleness
+rule.
 
 ```yaml
 advisor:
   gitlab:
     groups: [my-group]        # or --groups=my-group
-    host: gitlab.com          # set to your instance for self-hosted
+    host: gitlab.com          # your instance, for self-hosted GitLab
     binary: glab
     include-subgroups: true   # descend into subgroups
 ```
 
-Everything goes through `glab api` against GitLab's v4 REST API rather than the porcelain commands, because the porcelain output format varies between glab versions and some of it prompts interactively. Self-hosted instances work by setting `advisor.gitlab.host`; it is threaded through the clone URLs, the `glab --hostname` flag, and the git credential helper.
+All GitLab calls go through `glab api` against the v4 REST API. The porcelain commands are avoided
+because their output changes between glab versions and some of them prompt interactively. For a
+self-hosted instance, set `advisor.gitlab.host`; it is used for clone URLs, `glab --hostname`, and
+the Git credential helper.
+
+## Configuration
+
+Settings live under `advisor:` in `src/main/resources/application.yml`. Override any of them on the
+command line, for example `--advisor.staleness=PT6H`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| **What to crawl** | | |
+| `orgs` | `[dashaun-demo]` | GitHub organizations to crawl |
+| `gitlab.groups` | `[]` | GitLab groups to crawl |
+| `gitlab.include-subgroups` | `true` | Descend into GitLab subgroups |
+| `skip-archived` | `true` | Ignore archived repositories |
+| `skip-forks` | `false` | Ignore forked repositories. Off by default because `dashaun-demo` is entirely forks |
+| `dry-run` | `false` | Clone and analyse, never push or open anything. Same as `--dry-run` |
+| **Forges and tools** | | |
+| `github-host` | `github.com` | GitHub host for clone URLs and credentials |
+| `gh-binary` | `gh` | GitHub CLI to run |
+| `gitlab.host` | `gitlab.com` | GitLab instance, for self-hosted |
+| `gitlab.binary` | `glab` | GitLab CLI to run |
+| `advisor-binary` | `advisor` | Advisor CLI to run |
+| `git-binary` | `git` | Git executable to run |
+| `process.timeout-per-command` | `PT15M` | Time limit for any single CLI call; the process and its children are killed when it runs out |
+| `default-branch-fallback` | `main` | Used only when the forge reports no default branch |
+| **Bot requests** | | |
+| `staleness` | `PT24H` | Age at which a bot request is closed and recreated. `--staleness=1h` overrides it for one run (plain or ISO-8601; `0s` recreates every bot request) |
+| `bot-prefix` | `[AdvisorBot]` | Title prefix that marks this bot's requests |
+| `branches.upgrade-prefix` | `advisorbot/upgrade-` | Branch prefix for upgrade requests; a UTC timestamp is appended |
+| `branches.patch-prefix` | `advisorbot/patch-` | Branch prefix for patch requests; a UTC timestamp is appended |
+| `git.user-name` | `AdvisorBot` | Commit author name, set on each clone |
+| `git.user-email` | `advisorbot@dashaun.dev` | Commit author email, set on each clone |
+| **Workspace and mappings** | | |
+| `workspace` | `${user.dir}/.workspace` | Root of all work |
+| `mappings.dir-name` | `mappings` | Mapping store folder, inside `workspace` |
+| `mappings.work-dir-name` | `.mapping-work` | Scratch folder for snapshots and `advisor mapping create`, inside `workspace` |
+| `mappings.merge-strategy` | `override` | Advisor merge strategy for the local store |
+| `no-op-cache-ttl` | `PT30M` | How long empty upgrade plans and no-op patch runs stay cached (`PT0S` disables) |
+| **Reading Advisor output** | | |
+| `unmapped-marker` | `configure the projects of the following dependencies` | Console phrase that introduces Advisor's list of unmapped dependencies, used when a run writes no JSON report |
+| `error-rules` | see yaml | Regexes that map Advisor error text to an action |
+
+`error-rules` is the setting most likely to need tuning. Each rule turns Advisor error text into
+either `MISSING_MAPPING` (with the coordinate to generate) or `BAD_MAPPING` (roll back). When Advisor
+words an error a new way, add a regex; no code change is needed.
 
 ## Workspace layout
 
@@ -171,52 +281,28 @@ Everything goes through `glab api` against GitLab's v4 REST API rather than the 
 .workspace/
   .lock                  # single-instance guard
   .no-op-cache/          # short-lived cache for empty plans and no-op patch runs
-  advisor-loop.log       # everything diagnostic, at DEBUG
-  mappings/              # the local mapping store advisor reads
+  advisor-loop.log       # all diagnostics, at DEBUG
+  mappings/              # the local mapping store Advisor reads
   .mapping-work/         # scratch dirs for mapping snapshots and `advisor mapping create`
   <org>/<repo>/          # one persistent clone per repository
 ```
 
-Everything is relative to the working directory, so `.workspace` lands next to the jar you ran from.
+Paths are relative to the working directory, so `.workspace` is created wherever you run the jar.
 
-Clones use HTTPS and delegate credentials to the forge's own CLI (`gh auth git-credential` or
-`glab auth git-credential`), so a push works even on a machine set up only for SSH — set on the clone,
-never in your global git config. Advisor's own droppings (`.advisor/`, `target/`, `build/`) are
-registered in each clone's `.git/info/exclude` after every refresh, so they never reach a pull request.
-That only covers *untracked* files: a repository that **commits** a generated file (seen in the wild
-with `.git-versioned-pom.xml` from a git-versioning Maven extension) will see it rewritten by the build
-and carried into the PR. The fix belongs in that repository's `.gitignore`.
+Clones use HTTPS and get credentials from the forge CLI (`gh auth git-credential` or
+`glab auth git-credential`), so pushes work even on a machine set up only for SSH. The helper is set
+on each clone, never in your global Git config.
 
-## Configuration
-
-All settings live under `advisor:` in `src/main/resources/application.yml` and can be overridden on the command line, e.g. `--advisor.staleness=PT6H`.
-
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `orgs` | `[dashaun-demo]` | GitHub organizations to crawl |
-| `gitlab.groups` | `[]` | GitLab groups to crawl |
-| `gitlab.host` | `gitlab.com` | GitLab instance, for self-hosted |
-| `gitlab.include-subgroups` | `true` | Descend into GitLab subgroups |
-| `gitlab.binary` | `glab` | GitLab CLI to shell out to |
-| `github-host` | `github.com` | GitHub host used for clone URLs and credentials |
-| `gh-binary` | `gh` | GitHub CLI to shell out to |
-| `default-branch-fallback` | `main` | Used only when the forge does not report a default branch |
-| `staleness` | `PT24H` | Age at which a bot PR is deleted and recreated. Override per run with `--staleness=1h` (plain or ISO-8601; `0s` forces every bot PR to be recreated) |
-| `no-op-cache-ttl` | `PT30M` | Expiry window for cached empty upgrade plans and no-op patch runs (`PT0S` disables caching) |
-| `workspace` | `${user.dir}/.workspace` | Root of all work |
-| `bot-prefix` | `[AdvisorBot]` | Title prefix identifying this bot's PRs |
-| `skip-archived` | `true` | Ignore archived repos |
-| `skip-forks` | `false` | `dashaun-demo` is entirely forks, so forks are in scope |
-| `mappings.merge-strategy` | `override` | Advisor merge strategy for the local store |
-| `error-rules` | see yaml | Regexes mapping advisor error text to an action |
-
-`error-rules` is the part most likely to need tuning: it turns advisor's error text into either `MISSING_MAPPING` (with the coordinate to generate) or `BAD_MAPPING` (roll back). New advisor phrasings can be handled by adding a regex, without touching code.
+After every refresh, Advisor's generated files (`.advisor/`, `target/`, `build/`) are added to the
+clone's `.git/info/exclude` so they never reach a pull request. That covers untracked files only. If
+a repository **commits** a generated file, the build rewrites it and the change lands in the request.
+This has happened with `.git-versioned-pom.xml` from a git-versioning Maven extension. The fix
+belongs in that repository's `.gitignore`.
 
 ## Metrics and OpenTelemetry
 
-Set `ADVISOR_OTEL_ENABLED=true` and point `OTEL_EXPORTER_OTLP_ENDPOINT` at an OTLP/HTTP
-collector. Metrics and traces export on shutdown, including runs that finish between scheduled
-exports.
+Set `ADVISOR_OTEL_ENABLED=true` and point `OTEL_EXPORTER_OTLP_ENDPOINT` at an OTLP/HTTP collector.
+Metrics and traces are flushed on shutdown, so short runs still export.
 
 ```sh
 ADVISOR_OTEL_ENABLED=true OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
@@ -232,25 +318,24 @@ ADVISOR_OTEL_ENABLED=true OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
 | `advisor.loop.no_op_cache` | No-op cache count by operation (`upgrade`, `patch`) and outcome (`hit`, `miss`, `store`) |
 | `advisor.loop.build_config` | Build configuration count by command and status (`generated`, `rebuilt`, `reused`, `restored`, `restore_skipped`) |
 
-Pass traces include repository and Advisor command spans, including mapping commands on worker
-threads. Metrics and spans omit repository names, CLI arguments, and command output. Application
-logs continue to go to the workspace log.
+Traces contain a span per pass, per repository, and per Advisor command, including mapping commands
+on worker threads. Metrics and spans never include repository names, CLI arguments, or command
+output. Application logs still go to the workspace log.
 
 ## Troubleshooting
 
-The activity table owns the console, so there is no console logging at all. Everything diagnostic —
-including the `git`/`gh`/`advisor` stderr behind any `fail` — goes to `.workspace/advisor-loop.log`
-(override the path with `ADVISOR_LOOP_LOG`). When an activity reports `fail`, grep that file for the
+**Find out why something failed.** The activity table owns the console, so nothing else is printed.
+Everything diagnostic, including the `git`, `gh`, and `advisor` stderr behind each `fail`, goes to
+`.workspace/advisor-loop.log` (set `ADVISOR_LOOP_LOG` to move it). Search that file for the
 repository name.
 
-To retry, re-run the same namespace. The run skips the work covered by fresh bot requests and
-retries either kind that still needs a request. Narrow the run with `--repos`.
+**Retry.** Run the same namespace again. Work covered by fresh bot requests is skipped, and any kind
+that still needs a request is retried. Add `--repos` to narrow the run.
 
-**Pushes fail transiently.** Both forges have rejected a push once and then accepted the identical
-push on the next pass with nothing changed in between — GitHub with a plain failure, GitLab with
-`pre-receive hook declined`. There is no retry in the code today, so a transient failure costs that
-repository its PR until the next pass. If you see a lone `patch PR fail` or `patch MR fail`, re-run
-that repository before hunting for a cause:
+**A push failed once.** Both forges have rejected a push and then accepted the identical push on the
+next pass: GitHub with a plain failure, GitLab with `pre-receive hook declined`. advisor-loop does
+not retry pushes yet, so that repository waits for the next pass. Before you dig into a lone
+`patch PR fail` or `patch MR fail`, re-run just that repository:
 
 ```sh
 java -jar target/advisor-loop.jar --groups=my-group --repos=the-one-that-failed
@@ -258,6 +343,5 @@ java -jar target/advisor-loop.jar --groups=my-group --repos=the-one-that-failed
 
 ## Internals
 
-`AGENTS.md` documents the architecture, the Advisor behaviour that this code is built
-around, the design decisions that must not be undone, and which paths have actually been exercised
-against real repositories.
+`AGENTS.md` covers the architecture, the Advisor behaviour this code is built around, design
+decisions that must not be undone, and which paths have been exercised against real repositories.
